@@ -976,7 +976,15 @@ func (fc *funcCompile) compileTable(x *TableExpr) {
 			}
 		}
 	}
-	fc.emit(opNewTable, 0, 0)
+	narr, nrec := 0, 0
+	for i := range x.Fields {
+		if x.Fields[i].Kind == 0 {
+			narr++
+		} else {
+			nrec++
+		}
+	}
+	fc.emit(opNewTable, narr, nrec)
 	arrayIndex := 1
 	for i, f := range x.Fields {
 		fc.setLine(f.Value.ExprLine())

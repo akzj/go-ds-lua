@@ -133,6 +133,8 @@ func (s *State) fileMetaTable() *Table {
 }
 
 func (s *State) newFileUserdata(lf *luaFile) Value {
+	luaAllocEpoch.Add(1)
+	noteAlloc()
 	u := &UserData{data: lf, meta: s.fileMetaTable(), id: s.allocID()}
 	v := UserDataValue(u)
 	s.armFinalizer(v)

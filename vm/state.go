@@ -6,7 +6,9 @@ import (
 	"os"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
+	"weak"
 )
 
 // LuaError is an error raised by Lua code. Value can be any Lua value.
@@ -46,6 +48,8 @@ const (
 type Frame struct {
 	closure       *Closure
 	locals        []*Cell
+	smallCells    [2]Cell
+	smallLocals   [2]*Cell
 	stack         []Value
 	marks         []int
 	tbc           []Value
@@ -168,10 +172,14 @@ type State struct {
 	libData          map[string]any
 	gcParams         map[string]int64
 	rng              [4]uint64
-	finalizerMu      sync.Mutex
-	finalizerQueue   []Value
-	finalizerRunning bool
-	finalizerSeen    uint64
+	finalizerMu          sync.Mutex
+	finalizerQueue       []Value
+	finalizerQueued      atomic.Bool
+	finalizerRunning     bool
+	finalizerSeen        uint64
+	finalizerTables      []weak.Pointer[Table]
+	finalizerUsers       []weak.Pointer[UserData]
+	lastSweepFinalizable bool
 	shortStrings     map[string]string
 	memValid         bool
 	memEpoch         uint64
@@ -181,9 +189,24 @@ type State struct {
 	memStopBase      float64
 	memStopEpoch     uint64
 	closed           bool
+	ignoreEnv        bool
+	gcDebtSeen       int64
+	gcDebtLimit      int64
+	gcStepBudget     int64
+}
+
+// Options configures a new Lua state.
+type Options struct {
+	// IgnoreEnv disables Lua's use of environment variables such as
+	// LUA_PATH, LUA_CPATH and LUA_INIT (the -E command-line option).
+	IgnoreEnv bool
 }
 
 func NewState() *State {
+	return NewStateWithOptions(Options{})
+}
+
+func NewStateWithOptions(opts Options) *State {
 	s := &State{
 		global:       NewTable(),
 		registry:     NewTable(),
@@ -193,11 +216,13 @@ func NewState() *State {
 		stderr:       os.Stderr,
 		stdin:        os.Stdin,
 		startTime:    time.Now(),
-		warnings:     true,
+		warnings:     false,
 		gcMode:       "incremental",
 		libData:      make(map[string]any),
 		gcParams:     make(map[string]int64),
 		shortStrings: make(map[string]string),
+		ignoreEnv:    opts.IgnoreEnv,
+		gcDebtLimit:  minWeakSweepDebt,
 	}
 	s.main = &Thread{state: s, isMain: true, status: statusRunning}
 	s.registry.RawSetString("_LOADED", TableValue(s.loaded))
@@ -218,11 +243,13 @@ func (s *State) newCell(v Value) *Cell {
 
 func (s *State) newClosure(p *proto, upvals []*Cell) *Closure {
 	luaAllocEpoch.Add(1)
+	noteAlloc()
 	return &Closure{proto: p, upvals: upvals, id: s.allocID()}
 }
 
 func (s *State) newNative(name string, fn func(co *Thread, args []Value) []Value, upvals ...*Cell) *NativeFunction {
 	luaAllocEpoch.Add(1)
+	noteAlloc()
 	return &NativeFunction{name: name, fn: fn, upvals: upvals, id: s.allocID()}
 }
 
@@ -237,6 +264,9 @@ func (s *State) Stderr() io.Writer     { return s.stderr }
 func (s *State) SetStdout(w io.Writer) { s.stdout = w }
 func (s *State) SetStderr(w io.Writer) { s.stderr = w }
 func (s *State) SetStdin(r io.Reader)  { s.stdin = r }
+
+// SetWarnings enables or disables Lua warning output (the -W option).
+func (s *State) SetWarnings(on bool) { s.warnings = on }
 
 func (s *State) typeMetatable(t Type) *Table {
 	if t == TFloat {
@@ -467,7 +497,12 @@ func (co *Thread) pushClosureFrame(cl *Closure, args []Value, caller *Frame, wan
 		co.runtimeError("stack overflow")
 	}
 	p := cl.proto
-	f := &Frame{closure: cl, locals: make([]*Cell, p.numLocals), caller: caller, wanted: wanted, goCall: goCall, hookPending: true, lastHookLine: -1, lastHookPC: -1, isHookCall: co.launchingHook, callName: co.pendingName, callNameWhat: co.pendingWhat, extraargs: co.pendingExtra}
+	f := &Frame{closure: cl, caller: caller, wanted: wanted, goCall: goCall, hookPending: true, lastHookLine: -1, lastHookPC: -1, isHookCall: co.launchingHook, callName: co.pendingName, callNameWhat: co.pendingWhat, extraargs: co.pendingExtra}
+	if p.numLocals <= len(f.smallLocals) {
+		f.locals = f.smallLocals[:p.numLocals]
+	} else {
+		f.locals = make([]*Cell, p.numLocals)
+	}
 	co.pendingName = ""
 	co.pendingWhat = ""
 	co.pendingExtra = 0
@@ -484,7 +519,14 @@ func (co *Thread) pushClosureFrame(cl *Closure, args []Value, caller *Frame, wan
 		if i < len(args) {
 			v = args[i]
 		}
-		f.locals[i] = co.state.newCell(v)
+		if i < len(f.smallCells) {
+			c := &f.smallCells[i]
+			c.v = v
+			c.id = co.state.allocID()
+			f.locals[i] = c
+		} else {
+			f.locals[i] = co.state.newCell(v)
+		}
 	}
 	if p.isVararg {
 		var extra []Value

@@ -8,7 +8,10 @@ import (
 
 const defaultLuaPath = "./?.lua;./?/init.lua;/usr/local/share/lua/5.5/?.lua;/usr/local/share/lua/5.5/?/init.lua;/usr/local/lib/lua/5.5/?.lua;/usr/local/lib/lua/5.5/?/init.lua"
 
-func expandPathEnv(envName, def string) string {
+func (s *State) expandPathEnv(envName, def string) string {
+	if s.ignoreEnv {
+		return def
+	}
 	p := os.Getenv(envName + "_5_5")
 	if p == "" {
 		p = os.Getenv(envName)
@@ -49,8 +52,8 @@ func searchPath(name, path, sep, rep string) (string, string) {
 
 func (s *State) openPackage() {
 	pkg := NewTable()
-	pkg.RawSetString("path", StringValue(expandPathEnv("LUA_PATH", defaultLuaPath)))
-	pkg.RawSetString("cpath", StringValue(expandPathEnv("LUA_CPATH", "")))
+	pkg.RawSetString("path", StringValue(s.expandPathEnv("LUA_PATH", defaultLuaPath)))
+	pkg.RawSetString("cpath", StringValue(s.expandPathEnv("LUA_CPATH", "")))
 	pkg.RawSetString("config", StringValue("/\n;\n?\n!\n-\n"))
 	pkg.RawSetString("loaded", TableValue(s.loaded))
 	preload := s.registry.RawGetString("_PRELOAD").Table()

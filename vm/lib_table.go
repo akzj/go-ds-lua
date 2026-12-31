@@ -199,7 +199,7 @@ func tableUnpack(co *Thread, args []Value) []Value {
 		return nil
 	}
 	n := uint64(e) - uint64(i)
-	if n >= math.MaxInt32 || n+1 > 1_000_000 {
+	if n >= math.MaxInt32 || n+1 >= 1_000_000 {
 		co.runtimeError("too many results to unpack")
 	}
 	out := make([]Value, 0, n+1)

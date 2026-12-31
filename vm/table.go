@@ -2,8 +2,8 @@ package luavm
 
 import (
 	"math"
+	"reflect"
 	"strings"
-	"weak"
 )
 
 type keyKind uint8
@@ -23,24 +23,48 @@ type tableKey struct {
 	ptr  any
 }
 
-type weakKind uint8
+// deadKey is a non-owning identity for a deleted table key. It keeps enough
+// information to recognize a key that is still held by a traversal (for
+// example, next() after clearing fields) without retaining the key object.
+type deadKey struct {
+	kind keyKind
+	num  uint64
+	aux  uint64
+}
 
-const (
-	weakTable weakKind = iota
-	weakClosure
-	weakNative
-	weakUserData
-	weakThread
-)
+func stringKeyHash(s string) uint64 {
+	// FNV-1a; only used for tombstone identity, never for live lookups.
+	const offset = 14695981039346656037
+	const prime = 1099511628211
+	h := uint64(offset)
+	for i := 0; i < len(s); i++ {
+		h ^= uint64(s[i])
+		h *= prime
+	}
+	return h
+}
 
-// weakRef holds exactly one weak reference. It never retains its target.
-type weakRef struct {
-	kind     weakKind
-	table    weak.Pointer[Table]
-	closure  weak.Pointer[Closure]
-	native   weak.Pointer[NativeFunction]
-	userdata weak.Pointer[UserData]
-	thread   weak.Pointer[Thread]
+func ptrKeyToken(x any) uint64 {
+	if x == nil {
+		return 0
+	}
+	rv := reflect.ValueOf(x)
+	switch rv.Kind() {
+	case reflect.Pointer, reflect.Chan, reflect.Map, reflect.Func, reflect.Slice, reflect.UnsafePointer:
+		return uint64(rv.Pointer())
+	}
+	return 0
+}
+
+func deadKeyFor(k tableKey) deadKey {
+	switch k.kind {
+	case keyString:
+		return deadKey{kind: keyString, num: stringKeyHash(k.str), aux: uint64(len(k.str))}
+	case keyPtr:
+		return deadKey{kind: keyPtr, num: ptrKeyToken(k.ptr)}
+	default:
+		return deadKey{kind: k.kind, num: k.num}
+	}
 }
 
 func collectableValue(v Value) bool {
@@ -51,94 +75,46 @@ func collectableValue(v Value) bool {
 	return false
 }
 
-func makeWeakRef(v Value) *weakRef {
-	if !collectableValue(v) {
-		return nil
-	}
-	w := &weakRef{}
-	switch v.typ {
-	case TTable:
-		w.kind = weakTable
-		w.table = weak.Make(v.Table())
-	case TFunction:
-		if c := v.Closure(); c != nil {
-			w.kind = weakClosure
-			w.closure = weak.Make(c)
-		} else if n := v.Native(); n != nil {
-			w.kind = weakNative
-			w.native = weak.Make(n)
-		}
-	case TUserData:
-		w.kind = weakUserData
-		w.userdata = weak.Make(v.UserData())
-	case TThread:
-		w.kind = weakThread
-		w.thread = weak.Make(v.Thread())
-	}
-	return w
-}
-
-func (w *weakRef) Value() Value {
-	if w == nil {
-		return Nil
-	}
-	switch w.kind {
-	case weakTable:
-		if p := w.table.Value(); p != nil {
-			return TableValue(p)
-		}
-	case weakClosure:
-		if p := w.closure.Value(); p != nil {
-			return ClosureValue(p)
-		}
-	case weakNative:
-		if p := w.native.Value(); p != nil {
-			return NativeValue(p)
-		}
-	case weakUserData:
-		if p := w.userdata.Value(); p != nil {
-			return UserDataValue(p)
-		}
-	case weakThread:
-		if p := w.thread.Value(); p != nil {
-			return ThreadValue(p)
-		}
-	}
-	return Nil
-}
-
 type tableEntry struct {
-	key     tableKey // strong key (always for non-weak-key tables)
-	weakKey *weakRef // used when the key is a collectable value and keys are weak
-	value   Value    // strong value
-	weakVal *weakRef // used when the value is collectable and values are weak
-	alive   bool
+	key   tableKey // always the real key, including collectable weak keys
+	value Value    // always the real value, including collectable weak values
+	alive bool
 }
 
 // Table is a Lua table. It preserves insertion order for deterministic next()
 // traversal, including tombstones so that clearing fields during traversal is
-// well-defined. Weak tables use Go's standard-library weak pointers.
+// well-defined. Weak entries are kept inline and cleared by the VM's own
+// Lua-aware sweep (see gc.go); calling Go weak pointers on the read path would
+// let frequent reads keep weakly referenced objects alive via GC shading.
 type Table struct {
 	entries    []tableEntry
+	array      []Value
 	index      map[tableKey]int
+	dead       map[deadKey]int
 	live       int
 	maxInt     int64
-	meta       *Table
-	weakKeys   bool
-	weakValues bool
+	meta           *Table
+	weakKeys       bool
+	weakValues     bool
+	finalizerArmed bool
 }
 
 // NewTable creates an empty Lua table.
 func NewTable() *Table {
 	luaAllocEpoch.Add(1)
+	noteAlloc()
 	return &Table{}
 }
 
 func newTableHint(narr, nrec int) *Table {
 	luaAllocEpoch.Add(1)
+	noteAlloc()
 	t := &Table{}
-	if narr+nrec > 0 {
-		t.entries = make([]tableEntry, 0, narr+nrec)
+	if narr > 0 {
+		t.array = make([]Value, 0, narr)
+	}
+	if nrec > 0 {
+		t.entries = make([]tableEntry, 0, nrec)
 	}
 	return t
 }
@@ -251,60 +227,45 @@ func keyToLuaValue(k tableKey) Value {
 	return Nil
 }
 
-func entryKey(e *tableEntry) (Value, bool) {
-	if e.weakKey != nil {
-		v := e.weakKey.Value()
-		if v.IsNil() {
-			return Nil, false
-		}
-		return v, true
-	}
-	return keyToLuaValue(e.key), true
+func entryKey(e *tableEntry) Value {
+	return keyToLuaValue(e.key)
 }
 
-func entryValue(e *tableEntry) (Value, bool) {
-	if e.weakVal != nil {
-		v := e.weakVal.Value()
-		if v.IsNil() {
-			return Nil, false
-		}
-		return v, true
+func (t *Table) noteDead(k tableKey, idx int) {
+	if t.dead == nil {
+		t.dead = make(map[deadKey]int)
 	}
-	return e.value, true
+	t.dead[deadKeyFor(k)] = idx
 }
 
-func (t *Table) setEntryValue(e *tableEntry, v Value) {
-	if v.IsNil() {
-		e.value = Nil
-		e.weakVal = nil
+func (t *Table) markArrayDead(pos int) {
+	if pos < 0 || pos >= len(t.array) {
 		return
 	}
-	if t.weakValues && collectableValue(v) {
-		e.value = Nil
-		e.weakVal = makeWeakRef(v)
-	} else {
-		e.value = v
-		e.weakVal = nil
+	if !t.array[pos].IsNil() {
+		t.array[pos] = Nil
+		t.live--
+		t.noteDead(tableKey{kind: keyInt, num: uint64(pos + 1)}, -pos-1)
 	}
 }
 
 func (t *Table) markDead(i int) {
 	e := &t.entries[i]
 	if e.alive {
+		if t.index != nil {
+			delete(t.index, e.key)
+		}
 		e.alive = false
 		e.key = tableKey{}
-		e.weakKey = nil
 		e.value = Nil
-		e.weakVal = nil
 		t.live--
 	}
 }
 
-func (t *Table) noteKey(k Value) {
-	nk, ok := keyForValue(k)
-	if ok && nk.kind == keyInt {
-		if int64(nk.num) > t.maxInt {
-			t.maxInt = int64(nk.num)
+func (t *Table) noteKey(k tableKey) {
+	if k.kind == keyInt {
+		if int64(k.num) > t.maxInt {
+			t.maxInt = int64(k.num)
 		}
 	}
 }
@@ -318,123 +279,109 @@ func (t *Table) RawGet(key Value) Value {
 	if !ok {
 		return Nil
 	}
-	if t.weakKeys {
-		for i := range t.entries {
-			e := &t.entries[i]
-			if !e.alive {
-				continue
-			}
-			ek, ok := entryKey(e)
-			if !ok {
-				t.markDead(i)
-				continue
-			}
-			if RawEqual(ek, key) {
-				v, ok := entryValue(e)
-				if !ok {
-					t.markDead(i)
-					return Nil
-				}
-				return v
-			}
+	if k.kind == keyInt {
+		idx := int64(k.num)
+		if idx >= 1 && idx <= int64(len(t.array)) {
+			return t.array[idx-1]
 		}
-		return Nil
 	}
 	i := t.find(k)
 	if i < 0 || !t.entries[i].alive {
 		return Nil
 	}
-	v, ok := entryValue(&t.entries[i])
-	if !ok {
-		t.markDead(i)
-		return Nil
-	}
-	return v
+	return t.entries[i].value
 }
 
 func (t *Table) RawGetInt(i int64) Value {
+	if t != nil && i >= 1 && i <= int64(len(t.array)) {
+		return t.array[i-1]
+	}
 	return t.RawGet(IntValue(i))
 }
 
 func (t *Table) RawGetString(s string) Value {
-	return t.RawGet(StringValue(s))
+	if t == nil {
+		return Nil
+	}
+	i := t.find(tableKey{kind: keyString, str: s})
+	if i < 0 || !t.entries[i].alive {
+		return Nil
+	}
+	return t.entries[i].value
 }
 
 // RawGetKey gets by an internal key (primarily for internal fast paths).
 func (t *Table) RawGetKey(k tableKey) Value {
-	return t.RawGet(keyToLuaValue(k))
+	if t == nil {
+		return Nil
+	}
+	if k.kind == keyInt {
+		idx := int64(k.num)
+		if idx >= 1 && idx <= int64(len(t.array)) {
+			return t.array[idx-1]
+		}
+	}
+	i := t.find(k)
+	if i < 0 || !t.entries[i].alive {
+		return Nil
+	}
+	return t.entries[i].value
 }
 
 // RawSet assigns t[key] = value without metamethods.
 func (t *Table) RawSet(key, value Value) {
-	if t.weakKeys {
-		// Weak-key tables cannot use the strong-key index. This also makes
-		// non-collectable keys (numbers, strings, etc.) behave as in Lua:
-		// they simply remain in the table.
-		found := -1
-		var weakK *weakRef
-		if collectableValue(key) {
-			weakK = makeWeakRef(key)
-		}
-		for i := range t.entries {
-			e := &t.entries[i]
-			if !e.alive {
-				continue
-			}
-			ek, ok := entryKey(e)
-			if !ok {
-				t.markDead(i)
-				continue
-			}
-			if RawEqual(ek, key) {
-				found = i
-				break
-			}
-		}
-		if value.IsNil() {
-			if found >= 0 {
-				t.markDead(found)
-				if t.live == 0 {
-					t.entries = nil
-					t.index = nil
-					t.maxInt = 0
-				}
-			}
-			return
-		}
-		if found >= 0 {
-			e := &t.entries[found]
-			if !e.alive {
-				e.alive = true
-				t.live++
-			}
-			t.setEntryValue(e, value)
-			return
-		}
-		k, _ := keyForValue(key)
-		if weakK != nil {
-			// Do not retain a strong copy of a weak key inside the entry.
-			k = tableKey{}
-		}
-		e := tableEntry{key: k, weakKey: weakK, alive: true}
-		t.setEntryValue(&e, value)
-		t.entries = append(t.entries, e)
-		t.live++
-		t.noteKey(key)
+	if t == nil {
 		return
 	}
 	k := t.keyForSet(key)
-	if i := t.find(k); i >= 0 {
-		e := &t.entries[i]
-		if value.IsNil() {
+	isNil := value.IsNil()
+	if k.kind == keyInt {
+		idx := int64(k.num)
+		if idx >= 1 && idx <= int64(len(t.array)) {
+			pos := int(idx - 1)
+			if isNil {
+				t.markArrayDead(pos)
+			} else {
+				if t.array[pos].IsNil() {
+					t.live++
+					if idx > t.maxInt {
+						t.maxInt = idx
+					}
+				}
+				t.array[pos] = value
+			}
+			return
+		}
+		if idx == int64(len(t.array))+1 && !isNil {
+			if len(t.entries) == 0 || t.find(k) < 0 {
+				t.array = append(t.array, value)
+				t.live++
+				if idx > t.maxInt {
+					t.maxInt = idx
+				}
+				return
+			}
+		}
+	}
+	found := -1
+	if t.index != nil {
+		if i, ok := t.index[k]; ok {
+			found = i
+		}
+	} else {
+		found = t.find(k)
+	}
+	if found >= 0 {
+		e := &t.entries[found]
+		if isNil {
 			if e.alive {
-				if t.index == nil {
-					t.buildIndex()
+				t.noteDead(e.key, found)
+				if t.index != nil {
+					delete(t.index, e.key)
 				}
 				e.alive = false
 				e.key = tableKey{}
 				e.value = Nil
-				e.weakVal = nil
 				t.live--
 			}
 			return
@@ -444,14 +391,13 @@ func (t *Table) RawSet(key, value Value) {
 			e.key = k
 			t.live++
 		}
-		t.setEntryValue(e, value)
+		e.value = value
 		return
 	}
-	if value.IsNil() {
+	if isNil {
 		return
 	}
-	e := tableEntry{key: k, alive: true}
-	t.setEntryValue(&e, value)
+	e := tableEntry{key: k, value: value, alive: true}
 	i := len(t.entries)
 	t.entries = append(t.entries, e)
 	if t.index != nil {
@@ -460,10 +406,39 @@ func (t *Table) RawSet(key, value Value) {
 		t.buildIndex()
 	}
 	t.live++
-	t.noteKey(key)
+	t.noteKey(k)
 }
 
 func (t *Table) RawSetInt(i int64, v Value) {
+	if t == nil {
+		return
+	}
+	if i >= 1 && i <= int64(len(t.array)) {
+		pos := int(i - 1)
+		if v.IsNil() {
+			t.markArrayDead(pos)
+		} else {
+			if t.array[pos].IsNil() {
+				t.live++
+				if i > t.maxInt {
+					t.maxInt = i
+				}
+			}
+			t.array[pos] = v
+		}
+		return
+	}
+	if i == int64(len(t.array))+1 && !v.IsNil() {
+		k := tableKey{kind: keyInt, num: uint64(i)}
+		if len(t.entries) == 0 || t.find(k) < 0 {
+			t.array = append(t.array, v)
+			t.live++
+			if i > t.maxInt {
+				t.maxInt = i
+			}
+			return
+		}
+	}
 	t.RawSet(IntValue(i), v)
 }
 
@@ -500,53 +475,60 @@ func (t *Table) RawLen() int64 {
 
 // Next implements next(t, key). found is false when there is no successor.
 func (t *Table) Next(key Value) (Value, Value, bool) {
-	start := 0
-	if !key.IsNil() {
-		k, ok := keyForValue(key)
-		if !ok {
-			panicError("invalid key to 'next'")
+	if key.IsNil() {
+		if ak, av, ok := t.nextArray(0); ok {
+			return ak, av, true
 		}
-		found := -1
-		if t.weakKeys {
-			for i := range t.entries {
-				e := &t.entries[i]
-				if !e.alive {
-					continue
-				}
-				ek, ok := entryKey(e)
-				if !ok {
-					t.markDead(i)
-					continue
-				}
-				if RawEqual(ek, key) {
-					found = i
-					break
-				}
-			}
-		} else {
-			found = t.find(k)
-		}
-		if found < 0 {
-			panicError("invalid key to 'next'")
-		}
-		start = found + 1
+		return t.nextEntry(0)
 	}
+	k, ok := keyForValue(key)
+	if !ok {
+		panicError("invalid key to 'next'")
+	}
+	if k.kind == keyInt {
+		idx := int64(k.num)
+		if idx >= 1 && idx <= int64(len(t.array)) {
+			if ak, av, ok := t.nextArray(int(idx)); ok {
+				return ak, av, true
+			}
+			return t.nextEntry(0)
+		}
+	}
+	found := t.find(k)
+	if found < 0 {
+		if t.dead != nil {
+			if di, ok := t.dead[deadKeyFor(k)]; ok {
+				if di >= 0 {
+					return t.nextEntry(di + 1)
+				}
+				if ak, av, ok := t.nextArray(-di); ok {
+					return ak, av, true
+				}
+				return t.nextEntry(0)
+			}
+		}
+		panicError("invalid key to 'next'")
+	}
+	return t.nextEntry(found + 1)
+}
+
+func (t *Table) nextArray(start int) (Value, Value, bool) {
+	for i := start; i < len(t.array); i++ {
+		v := t.array[i]
+		if !v.IsNil() {
+			return IntValue(int64(i + 1)), v, true
+		}
+	}
+	return Nil, Nil, false
+}
+
+func (t *Table) nextEntry(start int) (Value, Value, bool) {
 	for i := start; i < len(t.entries); i++ {
 		e := &t.entries[i]
 		if !e.alive {
 			continue
 		}
-		k, ok := entryKey(e)
-		if !ok {
-			t.markDead(i)
-			continue
-		}
-		v, ok := entryValue(e)
-		if !ok {
-			t.markDead(i)
-			continue
-		}
-		return k, v, true
+		return keyToLuaValue(e.key), e.value, true
 	}
 	return Nil, Nil, false
 }
@@ -555,31 +537,17 @@ func (t *Table) Len() int {
 	if t == nil {
 		return 0
 	}
-	if t.weakKeys || t.weakValues {
-		// Drop dead weak entries before reporting a size.
-		for i := range t.entries {
-			e := &t.entries[i]
-			if !e.alive {
-				continue
-			}
-			if _, ok := entryKey(e); !ok {
-				t.markDead(i)
-				continue
-			}
-			if _, ok := entryValue(e); !ok {
-				t.markDead(i)
-			}
-		}
-	}
 	return t.live
 }
 
-func (t *Table) Entries() int { return len(t.entries) }
+func (t *Table) Entries() int { return len(t.entries) + len(t.array) }
 
 // Clear removes all entries while keeping the table identity.
 func (t *Table) Clear() {
 	t.entries = nil
+	t.array = nil
 	t.index = nil
+	t.dead = nil
 	t.live = 0
 	t.maxInt = 0
 }
@@ -603,29 +571,9 @@ func (t *Table) updateWeakMode() {
 	if wk == t.weakKeys && wv == t.weakValues {
 		return
 	}
-	old := t.entries
-	t.entries = nil
-	t.index = nil
-	t.live = 0
-	t.maxInt = 0
 	t.weakKeys = wk
 	t.weakValues = wv
 	if wk || wv {
-		registerWeakTable(t)
-	}
-	for i := range old {
-		e := &old[i]
-		if !e.alive {
-			continue
-		}
-		k, ok := entryKey(e)
-		if !ok {
-			continue
-		}
-		v, ok := entryValue(e)
-		if !ok {
-			continue
-		}
-		t.RawSet(k, v)
+		weakActive.Store(true)
 	}
 }

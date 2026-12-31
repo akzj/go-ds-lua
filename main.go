@@ -18,6 +18,7 @@ const (
 	actEval actionKind = iota
 	actRequire
 	actVersion
+	actWarn
 )
 
 type action struct {
@@ -42,9 +43,6 @@ func main() {
 	prog := "lua"
 	if len(os.Args) > 0 {
 		prog = os.Args[0]
-	}
-	if fc, err := os.ReadFile(prog); err == nil {
-		_ = fc
 	}
 	argv := os.Args
 	interactive := false
@@ -72,30 +70,41 @@ func main() {
 			scriptPos = i
 			break
 		}
-		switch a {
-		case "-e":
-			if i+1 >= len(argv) {
-				usage(prog)
-				os.Exit(1)
+		switch {
+		case strings.HasPrefix(a, "-e"):
+			chunk := a[2:]
+			if chunk == "" {
+				i++
+				if i >= len(argv) || strings.HasPrefix(argv[i], "-") {
+					usage(prog)
+					os.Exit(1)
+				}
+				chunk = argv[i]
 			}
-			actions = append(actions, action{kind: actEval, text: argv[i+1]})
-			i += 2
-		case "-l":
-			if i+1 >= len(argv) {
-				usage(prog)
-				os.Exit(1)
+			actions = append(actions, action{kind: actEval, text: chunk})
+			i++
+		case strings.HasPrefix(a, "-l"):
+			name := a[2:]
+			if name == "" {
+				i++
+				if i >= len(argv) || strings.HasPrefix(argv[i], "-") {
+					usage(prog)
+					os.Exit(1)
+				}
+				name = argv[i]
 			}
-			actions = append(actions, action{kind: actRequire, text: argv[i+1]})
-			i += 2
-		case "-v":
+			actions = append(actions, action{kind: actRequire, text: name})
+			i++
+		case a == "-v":
 			actions = append(actions, action{kind: actVersion})
 			i++
-		case "-i":
+		case a == "-i":
 			interactive = true
 			i++
-		case "-W":
+		case a == "-W":
+			actions = append(actions, action{kind: actWarn})
 			i++
-		case "-E":
+		case a == "-E":
 			noEnv = true
 			i++
 		default:
@@ -103,9 +112,8 @@ func main() {
 			os.Exit(1)
 		}
 	}
-	_ = noEnv
 
-	s := luavm.NewState()
+	s := luavm.NewStateWithOptions(luavm.Options{IgnoreEnv: noEnv})
 	// Build the arg table.
 	argTable := luavm.NewTable()
 	if scriptPos >= 0 {
@@ -120,8 +128,7 @@ func main() {
 	s.Global().RawSetString("arg", luavm.TableValue(argTable))
 
 	mainThread := s.MainThread()
-	runChunk := func(source, name string, args []luavm.Value) bool {
-		fn, lerr := s.Load(source, name, luavm.Nil)
+	runLoaded := func(fn luavm.Value, lerr *luavm.LuaError, args []luavm.Value) bool {
 		if lerr != nil {
 			fmt.Fprintf(os.Stderr, "%s: %s\n", prog, lerr.Error())
 			return false
@@ -136,26 +143,64 @@ func main() {
 		}
 		return true
 	}
+	runChunk := func(source, name string, args []luavm.Value) bool {
+		fn, lerr := s.Load(source, name, luavm.Nil)
+		return runLoaded(fn, lerr, args)
+	}
 
 	ok := true
-	for _, ac := range actions {
-		switch ac.kind {
-		case actVersion:
-			fmt.Println(versionString)
-		case actEval:
-			if !runChunk(ac.text, "=(command line)", nil) {
-				ok = false
-			}
-		case actRequire:
-			req := s.Global().RawGetString("require")
-			_, err := mainThread.Call(req, luavm.StringValue(ac.text))
-			if err != nil {
-				fmt.Fprintf(os.Stderr, "%s: %s\n", prog, err.Error())
-				ok = false
+	if !noEnv {
+		initName := "LUA_INIT_5_5"
+		init, found := os.LookupEnv(initName)
+		if !found {
+			initName = "LUA_INIT"
+			init, found = os.LookupEnv(initName)
+		}
+		if found {
+			if strings.HasPrefix(init, "@") {
+				fn, lerr := s.LoadFile(init[1:], "bt", luavm.Nil)
+				ok = runLoaded(fn, lerr, nil)
+			} else {
+				ok = runChunk(init, "="+initName, nil)
 			}
 		}
-		if !ok {
-			break
+	}
+	if ok {
+		for _, ac := range actions {
+			switch ac.kind {
+			case actVersion:
+				fmt.Println(versionString)
+			case actWarn:
+				s.SetWarnings(true)
+			case actEval:
+				if !runChunk(ac.text, "=(command line)", nil) {
+					ok = false
+				}
+			case actRequire:
+				modName := ac.text
+				globalName := ac.text
+				if idx := strings.IndexByte(ac.text, '='); idx >= 0 {
+					globalName = ac.text[:idx]
+					modName = ac.text[idx+1:]
+				} else if idx := strings.IndexByte(ac.text, '-'); idx >= 0 {
+					globalName = ac.text[:idx]
+				}
+				req := s.Global().RawGetString("require")
+				res, err := mainThread.Call(req, luavm.StringValue(modName))
+				if err != nil {
+					fmt.Fprintf(os.Stderr, "%s: %s\n", prog, err.Error())
+					ok = false
+				} else {
+					mod := luavm.Nil
+					if len(res) > 0 {
+						mod = res[0]
+					}
+					s.Global().RawSetString(globalName, mod)
+				}
+			}
+			if !ok {
+				break
+			}
 		}
 	}
 	if ok && scriptPos >= 0 {
@@ -205,46 +250,79 @@ func repl(prog string, s *luavm.State) {
 	fmt.Println(versionString)
 	fmt.Println("Type 'exit' or press Ctrl-D to leave.")
 	scanner := bufio.NewScanner(os.Stdin)
+	scanner.Buffer(make([]byte, 0, 64*1024), 1024*1024)
 	co := s.MainThread()
+	run := func(fn luavm.Value, lerr *luavm.LuaError) {
+		if lerr != nil {
+			fmt.Fprintln(os.Stderr, lerr.Error())
+			return
+		}
+		rets, err := co.Call(fn)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, err.Error())
+			return
+		}
+		if len(rets) == 0 {
+			return
+		}
+		ts := s.Global().RawGetString("tostring")
+		parts := make([]string, len(rets))
+		for i, v := range rets {
+			vals, terr := co.Call(ts, v)
+			if terr == nil && len(vals) > 0 {
+				parts[i] = vals[0].Str()
+			} else {
+				parts[i] = v.String()
+			}
+		}
+		fmt.Println(strings.Join(parts, "\t"))
+	}
+	var pending strings.Builder
 	for {
-		fmt.Print("> ")
+		if pending.Len() == 0 {
+			fmt.Print("> ")
+		} else {
+			fmt.Print(">> ")
+		}
 		if !scanner.Scan() {
 			fmt.Println()
 			return
 		}
 		line := scanner.Text()
-		if strings.TrimSpace(line) == "" {
-			continue
-		}
-		if strings.TrimSpace(line) == "exit" {
-			return
-		}
-		fn, lerr := s.Load(line, "=stdin", luavm.Nil)
-		if lerr != nil {
-			// Try as an expression.
-			fn, lerr = s.Load("return "+line, "=stdin", luavm.Nil)
-		}
-		if lerr != nil {
-			fmt.Fprintln(os.Stderr, lerr.Error())
-			continue
-		}
-		rets, err := co.Call(fn)
-		if err != nil {
-			fmt.Fprintln(os.Stderr, err.Error())
-			continue
-		}
-		if len(rets) > 0 {
-			parts := make([]string, len(rets))
-			for i, v := range rets {
-				ts := s.Global().RawGetString("tostring")
-				vals, terr := co.Call(ts, v)
-				if terr == nil && len(vals) > 0 {
-					parts[i] = vals[0].Str()
-				} else {
-					parts[i] = v.String()
-				}
+		if pending.Len() == 0 {
+			trimmed := strings.TrimSpace(line)
+			if trimmed == "" {
+				continue
 			}
-			fmt.Println(strings.Join(parts, "\t"))
+			if trimmed == "exit" {
+				return
+			}
+			if strings.HasPrefix(trimmed, "=") {
+				fn, lerr := s.Load("return "+trimmed[1:], "=stdin", luavm.Nil)
+				run(fn, lerr)
+				continue
+			}
+			// Try as an expression first, matching the standalone Lua REPL.
+			if fn, lerr := s.Load("return "+line+";", "=stdin", luavm.Nil); lerr == nil {
+				run(fn, nil)
+				continue
+			}
 		}
+		if pending.Len() > 0 {
+			pending.WriteByte('\n')
+		}
+		pending.WriteString(line)
+		source := pending.String()
+		fn, lerr := s.Load(source, "=stdin", luavm.Nil)
+		if lerr != nil && isIncompleteChunk(lerr.Error()) {
+			continue
+		}
+		pending.Reset()
+		run(fn, lerr)
 	}
+}
+
+func isIncompleteChunk(msg string) bool {
+	msg = strings.TrimSpace(msg)
+	return strings.HasSuffix(msg, "<eof>") || strings.HasSuffix(msg, "'<eof>'")
 }

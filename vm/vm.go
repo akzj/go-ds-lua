@@ -61,7 +61,7 @@ func (co *Thread) runVM(base int) {
 				f.transferVals = savedVals
 			}
 		}
-		if !co.hookActive {
+		if !co.hookActive && co.hookMask != 0 {
 			curPC := f.pc
 			curLine := int(p.code[curPC].line)
 			// Our explicit-register VM uses SetLocal for assignments that
@@ -91,6 +91,7 @@ func (co *Thread) runVM(base int) {
 		co.insCount++
 		if co.insCount&0xff == 0 {
 			co.pollFinalizers()
+			co.maybeWeakSweep()
 		}
 		switch ins.op {
 		case opNop:
@@ -160,7 +161,7 @@ func (co *Thread) runVM(base int) {
 				co.errorAt(int(ins.line), "internal stack underflow")
 			}
 			t := f.stack[len(f.stack)-1].Table()
-			t.RawSet(IntValue(int64(ins.a)), val)
+			t.RawSetInt(int64(ins.a), val)
 		case opSetArrayMark:
 			m := f.popMark()
 			if m < 1 || m > len(f.stack) {
@@ -169,7 +170,7 @@ func (co *Thread) runVM(base int) {
 			t := f.stack[m-1].Table()
 			idx := int64(ins.a)
 			for _, v := range f.stack[m:] {
-				t.RawSet(IntValue(idx), v)
+				t.RawSetInt(idx, v)
 				idx++
 			}
 			// Keep the table at position m-1 (and any values below it).
@@ -420,7 +421,7 @@ func (co *Thread) runVM(base int) {
 			}
 			f.push(ClosureValue(co.state.newClosure(child, ups)))
 		case opNewTable:
-			f.push(TableValue(NewTable()))
+			f.push(TableValue(newTableHint(int(ins.a), int(ins.b))))
 		case opTBC:
 			v := f.getLocal(int(ins.a))
 			if !(v.IsNil() || (v.typ == TBool && !v.Bool())) {
@@ -874,6 +875,7 @@ func (co *Thread) concat(a, b Value, descA, descB string) Value {
 	ok1 := a.typ == TString || a.IsNumber()
 	ok2 := b.typ == TString || b.IsNumber()
 	if ok1 && ok2 {
+		noteAlloc()
 		return StringValue(numToStringValue(a) + numToStringValue(b))
 	}
 	mm := co.metamethod(a, "__concat")
@@ -1013,24 +1015,23 @@ func (co *Thread) setTableDesc(t Value, key, val Value, desc string) {
 	for loop := 0; loop < 2000; loop++ {
 		if t.typ == TTable {
 			tbl := t.Table()
-			if !tbl.RawGet(key).IsNil() {
-				tbl.RawSet(key, val)
-				return
-			}
-			var mm Value
 			if tbl.meta != nil {
-				mm = tbl.meta.RawGetString("__newindex")
+				mm := tbl.meta.RawGetString("__newindex")
+				if !mm.IsNil() {
+					if !tbl.RawGet(key).IsNil() {
+						tbl.RawSet(key, val)
+						return
+					}
+					if mm.typ == TFunction {
+						co.callMeta(mm, []Value{t, key, val}, "newindex")
+						return
+					}
+					t = mm
+					continue
+				}
 			}
-			if mm.IsNil() {
-				tbl.RawSet(key, val)
-				return
-			}
-			if mm.typ == TFunction {
-				co.callMeta(mm, []Value{t, key, val}, "newindex")
-				return
-			}
-			t = mm
-			continue
+			tbl.RawSet(key, val)
+			return
 		}
 		mm := co.metamethod(t, "__newindex")
 		if mm.IsNil() {

@@ -137,11 +137,12 @@ func (f *NativeFunction) String() string { return "function: builtin" }
 // UserData is a full userdata object. Library objects (files, etc.) keep
 // their Go representation in data.
 type UserData struct {
-	data       any
-	meta       *Table
-	uservalues []Value
-	id         uint64
-	kind       string
+	data           any
+	meta           *Table
+	uservalues     []Value
+	id             uint64
+	kind           string
+	finalizerArmed bool
 }
 
 func (u *UserData) Data() any { return u.data }

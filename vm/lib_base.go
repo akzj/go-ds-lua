@@ -550,20 +550,19 @@ func baseCollectGarbage(co *Thread, args []Value) []Value {
 	case "stop":
 		s.gcStopped = true
 		s.memStopValid = false
+		s.gcStepBudget = 0
 		return []Value{IntValue(0)}
 	case "restart":
 		s.gcStopped = false
 		s.memStopValid = false
 		s.memValid = false
+		s.gcStepBudget = 0
 		return []Value{IntValue(0)}
 	case "count":
 		return []Value{FloatValue(co.state.memoryKB())}
 	case "step":
-		if s.gcStopped {
-			return []Value{BoolValue(false)}
-		}
-		co.gcCollect()
-		return []Value{BoolValue(true)}
+		siz := co.optIntegerArg(args, 2, 0)
+		return []Value{BoolValue(co.gcStep(siz))}
 	case "isrunning":
 		return []Value{BoolValue(!s.gcStopped)}
 	case "incremental", "generational":
